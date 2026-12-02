@@ -10,8 +10,10 @@ final class CoreAPIInterceptor: RequestAdapter, Sendable {
     private enum Header {
         static let accountToken = "X-Account-Auth-Token"
         static let deviceID = "X-Device-ID"
-        static let appCheck = "X-Firebase-AppCheck"
+        static let appCheck = appCheckHeader
     }
+
+    static let appCheckHeader = "X-Firebase-AppCheck"
 
     nonisolated func adapt(_ urlRequest: URLRequest, for session: Session, completion: @escaping @Sendable (Result<URLRequest, any Error>) -> Void) {
         Task { @MainActor in
@@ -38,11 +40,11 @@ final class CoreAPIInterceptor: RequestAdapter, Sendable {
     /// How long a request waits for an App Check token before it goes out without the header.
     private static let appCheckTimeout: Duration = .seconds(3)
 
-    /// The App Check token, or `nil` on failure or after `appCheckTimeout`. When Firebase can't be
+    /// The App Check token, or `nil` on failure or after `timeout`. When Firebase can't be
     /// reached the fetch hangs for minutes and ignores cancellation, so it is raced against a
     /// sleep rather than run in a task group (which would wait for it anyway).
     @MainActor
-    private static func appCheckToken() async -> String? {
+    static func appCheckToken(timeout: Duration = appCheckTimeout) async -> String? {
         @MainActor final class Once { var resumed = false }
         let once = Once()
         return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
@@ -52,7 +54,7 @@ final class CoreAPIInterceptor: RequestAdapter, Sendable {
                 continuation.resume(returning: token)
             }
             Task { @MainActor in resume(try? await AppCheck.appCheck().token(forcingRefresh: false).token) }
-            Task { @MainActor in try? await Task.sleep(for: appCheckTimeout); resume(nil) }
+            Task { @MainActor in try? await Task.sleep(for: timeout); resume(nil) }
         }
     }
 }

@@ -605,4 +605,32 @@ struct CoreAPIClientTests {
         #expect("user@host".urlEscaped == "user%40host")
         #expect("#fragment".urlEscaped == "%23fragment")
     }
+
+    // MARK: - App Check Replay
+
+    private func appCheckRefusal() -> CoreAPIError {
+        .serverError(reason: "Verification failed", errorType: CoreAPIClient.appCheckFailedType)
+    }
+
+    @Test("An App Check refusal of a request sent without a token is replayable")
+    func appCheckRefusalWithoutTokenIsReplayable() {
+        let request = URLRequest(url: URL(string: "https://api.example.com/growup/discover")!)
+        #expect(CoreAPIClient.isMissingAppCheckToken(appCheckRefusal(), request: request))
+    }
+
+    @Test("An App Check refusal of a request that carried a token is not replayed")
+    func appCheckRefusalWithTokenIsNotReplayable() {
+        var request = URLRequest(url: URL(string: "https://api.example.com/growup/discover")!)
+        request.setValue("token", forHTTPHeaderField: "X-Firebase-AppCheck")
+        #expect(!CoreAPIClient.isMissingAppCheckToken(appCheckRefusal(), request: request))
+    }
+
+    @Test("Other errors are not replayed for App Check")
+    func otherErrorsAreNotReplayable() {
+        let request = URLRequest(url: URL(string: "https://api.example.com/growup/discover")!)
+        let notFound = CoreAPIError.serverError(reason: "Not found", errorType: "not_found")
+        #expect(!CoreAPIClient.isMissingAppCheckToken(notFound, request: request))
+        #expect(!CoreAPIClient.isMissingAppCheckToken(.connectionError(reason: "offline"), request: request))
+        #expect(!CoreAPIClient.isMissingAppCheckToken(appCheckRefusal(), request: nil))
+    }
 }

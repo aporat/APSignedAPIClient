@@ -265,27 +265,24 @@ public final class CoreAPIClient: Sendable {
         // A prior cancel() only applies to requests in flight at that time.
         transientRetrier.isReloadingCancelled = false
 
-        let urlRequest: URLRequest
-        do {
-            urlRequest = try CoreAPIClient.buildURLRequest(method: method, path: path, parameters: parameters, priority: priority)
-        } catch {
-            throw CoreAPIError.failed(reason: "Failed to create URLRequest: \(error.localizedDescription)")
+        // Built per attempt: a replay carries its own timestamp and signature.
+        let send = { () async throws(CoreAPIError) -> DataResponse<JSON, AFError> in
+            let urlRequest: URLRequest
+            do {
+                urlRequest = try CoreAPIClient.buildURLRequest(method: method, path: path, parameters: parameters, priority: priority)
+            } catch {
+                throw CoreAPIError.failed(reason: "Failed to create URLRequest: \(error.localizedDescription)")
+            }
+
+            return await self.sessionManager.request(urlRequest)
+                .validate()
+                .serializingDecodable(JSON.self, automaticallyCancelling: true)
+                .response
         }
-        
-        let dataTask = sessionManager.request(urlRequest)
-            .validate()
-            .serializingDecodable(JSON.self, automaticallyCancelling: true)
-        
-        let response = await dataTask.response
-        
-        switch response.result {
-        case .success(let value):
-            return value
-        case .failure:
-            throw Self.generateError(from: response)
-        }
+
+        return try await Self.value(of: await send(), replayingWith: send)
     }
-    
+
     // MARK: - Upload
 
     @discardableResult
@@ -308,40 +305,72 @@ public final class CoreAPIClient: Sendable {
             throw CoreAPIError.failed(reason: "Invalid base URL")
         }
 
-        var urlRequest = URLRequest(url: baseURL.appendingPathComponent(path))
-        urlRequest.method = .post
-        urlRequest = CoreAPIClient.addSignatureHeaders(urlRequest, params: parameters)
+        let send = { () async throws(CoreAPIError) -> DataResponse<JSON, AFError> in
+            var urlRequest = URLRequest(url: baseURL.appendingPathComponent(path))
+            urlRequest.method = .post
+            urlRequest = CoreAPIClient.addSignatureHeaders(urlRequest, params: parameters)
 
-        let uploadTask = sessionManager.upload(
-            multipartFormData: { multipart in
-                for (key, value) in parameters {
-                    let stringValue: String
-                    switch value {
-                    case let s as String: stringValue = s
-                    case let b as Bool: stringValue = b ? "1" : "0"
-                    default: stringValue = "\(value)"
+            return await self.sessionManager.upload(
+                multipartFormData: { multipart in
+                    for (key, value) in parameters {
+                        let stringValue: String
+                        switch value {
+                        case let s as String: stringValue = s
+                        case let b as Bool: stringValue = b ? "1" : "0"
+                        default: stringValue = "\(value)"
+                        }
+                        if let fieldData = stringValue.data(using: .utf8) {
+                            multipart.append(fieldData, withName: key)
+                        }
                     }
-                    if let fieldData = stringValue.data(using: .utf8) {
-                        multipart.append(fieldData, withName: key)
-                    }
-                }
-                multipart.append(data, withName: "file", fileName: fileName, mimeType: mimeType)
-            },
-            with: urlRequest
-        )
-        .validate()
-        .serializingDecodable(JSON.self, automaticallyCancelling: true)
-
-        let response = await uploadTask.response
-
-        switch response.result {
-        case .success(let value):
-            return value
-        case .failure:
-            throw Self.generateError(from: response)
+                    multipart.append(data, withName: "file", fileName: fileName, mimeType: mimeType)
+                },
+                with: urlRequest
+            )
+            .validate()
+            .serializingDecodable(JSON.self, automaticallyCancelling: true)
+            .response
         }
+
+        return try await Self.value(of: await send(), replayingWith: send)
     }
-    
+
+    // MARK: - App Check Replay
+
+    /// `error_type` the server answers with when it refuses a request over App Check.
+    static let appCheckFailedType = "app_check_failed"
+
+    /// How long a refused request waits for the App Check token before it is given up on.
+    private static let appCheckReplayTimeout: Duration = .seconds(10)
+
+    /// The response's value, or its error. A request the server refused because it carried no
+    /// App Check token is sent once more when the token can be had after all: the interceptor
+    /// only waits a few seconds for it, so on a slow connection the first requests after a
+    /// cold start or a token expiry go out without one. The server refuses before it does any
+    /// work, so the replay is safe for every method. A request that did carry a token is not
+    /// replayed: the same token would be refused again.
+    private static func value(
+        of response: DataResponse<JSON, AFError>,
+        replayingWith send: () async throws(CoreAPIError) -> DataResponse<JSON, AFError>
+    ) async throws(CoreAPIError) -> JSON {
+        if case .success(let value) = response.result { return value }
+
+        let error = generateError(from: response)
+        guard isMissingAppCheckToken(error, request: response.request),
+              await CoreAPIInterceptor.appCheckToken(timeout: appCheckReplayTimeout) != nil
+        else { throw error }
+
+        let replay = try await send()
+        if case .success(let value) = replay.result { return value }
+        throw generateError(from: replay)
+    }
+
+    /// Whether `error` is the server's App Check refusal of a request sent without a token.
+    static func isMissingAppCheckToken(_ error: CoreAPIError, request: URLRequest?) -> Bool {
+        guard error.errorType == appCheckFailedType, let request else { return false }
+        return (request.value(forHTTPHeaderField: CoreAPIInterceptor.appCheckHeader) ?? "").isEmpty
+    }
+
     // MARK: - Helpers (Signature & Encoding)
     
     private enum BuildError: Error { case invalidBaseURL }

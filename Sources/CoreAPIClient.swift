@@ -131,6 +131,11 @@ public enum CoreAPIError: Error, LocalizedError {
         }
     }
 
+    /// The message for a 5xx that came without one of the server's own.
+    static var serverFailureReason: String {
+        String(localized: "Something went wrong on our end. Please try again in a moment.", bundle: .module, comment: "Error message for a server failure that came without a message")
+    }
+
     /// The message for a request that never reached the server.
     static var connectionFailureReason: String {
         String(localized: "Please check your network connection.", bundle: .module, comment: "Error message for a network failure")
@@ -499,8 +504,16 @@ public final class CoreAPIClient: Sendable {
         var responseJSON: JSON?
         if let data = response.data { responseJSON = try? JSON(data: data) }
         
+        // What the server says it is: the body's `error_code`, else the HTTP status.
+        let statusCode = responseJSON?["error_code"].int ?? response.response?.statusCode
+
+        // A 5xx the API did not write (a 502, 503 or 504 from the load balancer while a deploy
+        // rolls over, a gateway's HTML page) has no `error_message`, and Alamofire's own
+        // description ("Response status code was unacceptable: 503.") is not for the user.
+        let isServerFailure = (statusCode ?? 0) >= 500
         let errorMessage: String = (
             responseJSON?["error_message"].string ??
+            (isServerFailure ? CoreAPIError.serverFailureReason : nil) ??
             response.error?.localizedDescription ??
             HTTPURLResponse.localizedString(forStatusCode: response.response?.statusCode ?? 0)
         )
@@ -511,8 +524,11 @@ public final class CoreAPIClient: Sendable {
         var code: APIStatusCode = .badRequest
         if let intCode = responseJSON?["error_code"].int, let mapped = APIStatusCode(rawValue: intCode) {
             code = mapped
-        } else if let statusCode = response.response?.statusCode, let mapped = APIStatusCode(rawValue: statusCode) {
+        } else if let httpStatus = response.response?.statusCode, let mapped = APIStatusCode(rawValue: httpStatus) {
             code = mapped
+        } else if isServerFailure {
+            // Every other 5xx is the server's failure too, not a request the user got wrong.
+            code = .internalServerError
         }
 
         switch code {

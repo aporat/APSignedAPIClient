@@ -543,6 +543,34 @@ struct CoreAPIClientTests {
         #expect(String(describing: error).hasPrefix(expectedCase))
     }
 
+    @Test("A 5xx without a body of the server's own is a server error with a message for the user", arguments: [502, 503, 504])
+    func generateErrorBodylessServerFailure(statusCode: Int) {
+        let response = DataResponse<JSON, AFError>(
+            request: nil,
+            response: HTTPURLResponse(url: URL(string: "https://api.example.com/test")!, statusCode: statusCode, httpVersion: nil, headerFields: nil),
+            data: Data("<html>Bad Gateway</html>".utf8), metrics: nil, serializationDuration: 0,
+            result: .failure(.responseValidationFailed(reason: .unacceptableStatusCode(code: statusCode)))
+        )
+        let error = CoreAPIClient.generateError(from: response)
+
+        #expect(String(describing: error).hasPrefix("serverError"))
+        #expect(error.errorDescription == CoreAPIError.serverFailureReason)
+        #expect(error.errorType == nil)
+    }
+
+    @Test("A 503 the server wrote keeps its own message")
+    func generateErrorServerWritten503() throws {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "error_code": 503, "error_message": "AI is busy", "error_type": "ai_unavailable", "error_title": "AI Unavailable"
+        ])
+        let error = CoreAPIClient.generateError(from: Self.response(statusCode: 503, data: body))
+
+        #expect(String(describing: error).hasPrefix("serverError"))
+        #expect(error.errorDescription == "AI is busy")
+        #expect(error.errorTitle == "AI Unavailable")
+        #expect(error.errorType == "ai_unavailable")
+    }
+
     @Test("Response mapping reports an explicit cancel as canceled")
     func generateErrorCancelled() {
         let response = DataResponse<JSON, AFError>(
